@@ -1108,6 +1108,30 @@ function verifyDraftFile(filePath, tracker, drawOverride = null) {
   const allBoldTokens = new Set();
   const passageReports = [];
   const unannotatedOov = new Map();
+  const redundantAnnotated = new Map();
+
+  const isKnownWithoutAnnotation = (tok) => {
+    if (tok.length <= 1) return true;
+    if (basicSet.has(tok) || studiedSet.has(tok)) return true;
+    for (const formSet of targetMap.values()) {
+      if (formSet.has(tok)) return true;
+    }
+    return false;
+  };
+
+  const isKnownTokenOrCompound = (rawLower) => {
+    const noPoss = rawLower.endsWith("'s")
+      ? rawLower.slice(0, -2)
+      : rawLower.endsWith("s'")
+      ? rawLower.slice(0, -1)
+      : rawLower;
+    if (isKnownWithoutAnnotation(rawLower) || isKnownWithoutAnnotation(noPoss)) return true;
+    if (noPoss.includes("-")) {
+      const parts = noPoss.split("-").filter(Boolean);
+      if (parts.length > 1 && parts.every((p) => isKnownWithoutAnnotation(p))) return true;
+    }
+    return false;
+  };
 
   const minWords = tracker.defaults.passage_min_words ?? PASSAGE_MIN_WORDS;
   const maxWords = tracker.defaults.passage_max_words ?? PASSAGE_MAX_WORDS;
@@ -1120,7 +1144,14 @@ function verifyDraftFile(filePath, tracker, drawOverride = null) {
   passages.forEach((text, idx) => {
     const annotated = extractAnnotatedWords(text);
     const annotatedForms = new Set();
+    const passageRedundantAnnotated = [];
     for (const aw of annotated) {
+      if (isKnownTokenOrCompound(aw)) {
+        passageRedundantAnnotated.push(aw);
+        const list = redundantAnnotated.get(aw) || [];
+        if (!list.includes(idx + 1)) list.push(idx + 1);
+        redundantAnnotated.set(aw, list);
+      }
       for (const f of generateInflections(aw)) annotatedForms.add(f);
     }
 
@@ -1140,14 +1171,7 @@ function verifyDraftFile(filePath, tracker, drawOverride = null) {
       allPassageTokens.add(noPoss);
       passageTokenSet.add(noPoss);
 
-      const isAllowed = (tok) => {
-        if (tok.length <= 1) return true;
-        if (basicSet.has(tok) || studiedSet.has(tok) || annotatedForms.has(tok)) return true;
-        for (const formSet of targetMap.values()) {
-          if (formSet.has(tok)) return true;
-        }
-        return false;
-      };
+      const isAllowed = (tok) => isKnownWithoutAnnotation(tok) || annotatedForms.has(tok);
 
       let ok = isAllowed(lower) || isAllowed(noPoss);
       if (!ok && noPoss.includes("-")) {
@@ -1197,6 +1221,7 @@ function verifyDraftFile(filePath, tracker, drawOverride = null) {
       questions_ok: qCount === QUESTIONS_PER_PASSAGE && validOptionsOk,
       annotated_oov_count: annotated.size,
       annotated_oov_words: [...annotated],
+      redundant_annotated_words: passageRedundantAnnotated,
       unannotated_oov_words: [...new Set(passageOov)],
     });
   });
@@ -1256,6 +1281,11 @@ function verifyDraftFile(filePath, tracker, drawOverride = null) {
   if (unannotatedOov.size > 0) {
     errors.push(`检测到 ${unannotatedOov.size} 个未加中文注释的超纲词：${[...unannotatedOov.keys()].join(", ")}`);
   }
+  if (redundantAnnotated.size > 0) {
+    errors.push(
+      `检测到 ${redundantAnnotated.size} 个已学/基础词被多余添加了中文注释（请去掉括号避免剧透）：${[...redundantAnnotated.keys()].join(", ")}`
+    );
+  }
   if (tooManyAnnotated.length > 0) {
     errors.push(`部分文章注释超纲词超过上限（${maxAnnotated}个）：第 ${tooManyAnnotated.map((p) => p.passage).join(", ")} 篇`);
   }
@@ -1304,6 +1334,7 @@ function verifyDraftFile(filePath, tracker, drawOverride = null) {
     missing_targets: missingTargets,
     wrongly_bolded_retries: wronglyBoldedRetries,
     unannotated_oov: Object.fromEntries(unannotatedOov),
+    redundant_annotated: Object.fromEntries(redundantAnnotated),
     answer_keys_found: Object.keys(parsedForRender.answerKey).length,
     missing_answer_keys: missingAnswerKeys,
     has_p3_breakdown: parsedForRender.hasBreakdownSection,
