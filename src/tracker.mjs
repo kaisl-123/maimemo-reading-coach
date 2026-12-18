@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   parseReadingMarkdown,
@@ -20,7 +20,10 @@ const API_PACE_MS = 220;
 const RETRY_INTERVALS = [2, 5, 10]; // days after miss: 1st -> +2d, 2nd -> +5d, 3rd+ -> +10d
 const PASSAGE_MIN_WORDS = 105;
 const PASSAGE_MAX_WORDS = 175;
+const PASSAGE3_MIN_WORDS = 115;
+const PASSAGE3_MAX_WORDS = 195;
 const QUESTIONS_PER_PASSAGE = 3;
+const MIN_BREAKDOWN_SENTENCES = 2;
 
 const IRREGULAR_TO_BASE = {
   am: "be", is: "be", are: "be", was: "be", were: "be", been: "be", being: "be",
@@ -121,6 +124,7 @@ function buildRuntime() {
     wordsPerDay: Math.max(9, Math.min(90, Number(env.WORDS_PER_DAY) || 36)),
     attackQuota: Math.max(0, Math.min(30, Number(env.ATTACK_QUOTA) || 12)),
     maxAnnotatedOov: Math.max(0, Math.min(10, Number(env.MAX_ANNOTATED_OOV) || 3)),
+    passage3MaxWords: Math.max(150, Math.min(260, Number(env.PASSAGE3_MAX_WORDS) || PASSAGE3_MAX_WORDS)),
     notepadTitle: env.NOTEPAD_TITLE || "AI 阅读卡壳词",
     notepadBrief: "AI 每日三篇阅读复习中记录的卡壳词与易忘词，按日期自动同步",
     notepadTags: ["AI阅读", "卡壳词"],
@@ -285,6 +289,8 @@ function createEmptyTracker() {
       max_annotated_oov_per_passage: RUNTIME.config.maxAnnotatedOov,
       passage_min_words: PASSAGE_MIN_WORDS,
       passage_max_words: PASSAGE_MAX_WORDS,
+      passage3_min_words: PASSAGE3_MIN_WORDS,
+      passage3_max_words: RUNTIME.config.passage3MaxWords,
     },
     maimemo_stats: {
       total_planned_count: 0,
@@ -314,11 +320,14 @@ function loadTracker() {
     max_annotated_oov_per_passage: RUNTIME.config.maxAnnotatedOov,
     passage_min_words: PASSAGE_MIN_WORDS,
     passage_max_words: PASSAGE_MAX_WORDS,
+    passage3_min_words: PASSAGE3_MIN_WORDS,
+    passage3_max_words: RUNTIME.config.passage3MaxWords,
     ...(t.defaults || {}),
   };
   if (RUNTIME.env.WORDS_PER_DAY) t.defaults.words_per_day = RUNTIME.config.wordsPerDay;
   if (RUNTIME.env.ATTACK_QUOTA) t.defaults.attack_quota = RUNTIME.config.attackQuota;
   if (RUNTIME.env.MAX_ANNOTATED_OOV) t.defaults.max_annotated_oov_per_passage = RUNTIME.config.maxAnnotatedOov;
+  if (RUNTIME.env.PASSAGE3_MAX_WORDS) t.defaults.passage3_max_words = RUNTIME.config.passage3MaxWords;
   if (!t.extra_words || typeof t.extra_words !== "object") {
     t.extra_words = {};
   }
@@ -1025,19 +1034,54 @@ function tokenizeEnglish(text) {
   return matches.map((t) => t.replace(/’/g, "'"));
 }
 
-function verifyDraftFile(filePath, tracker) {
+function buildDrawFromHistory(tracker, requestedDay) {
+  const history = tracker.history || [];
+  if (history.length === 0) {
+    throw new Error("还没有任何已归档的阅读记录，无法按历史天数校验或重写");
+  }
+  const targetDay =
+    requestedDay !== undefined && requestedDay !== null && requestedDay !== ""
+      ? Number(requestedDay)
+      : tracker.day || history[history.length - 1].day;
+  if (!Number.isInteger(targetDay) || targetDay <= 0) {
+    throw new Error(`无效的天数参数 --day ${requestedDay}`);
+  }
+  const hist = history.find((h) => h.day === targetDay);
+  if (!hist) {
+    throw new Error(`找不到 Day ${targetDay} 的归档记录`);
+  }
+  const words = hist.words || [];
+  const retryBlindWords = hist.retry_blind_words || [];
+  const blindSet = new Set(retryBlindWords.map((w) => w.toLowerCase()));
+  return {
+    history: hist,
+    draw: {
+      day: hist.day,
+      date: hist.date,
+      round: hist.round,
+      total_count: words.length,
+      retry_blind_words: retryBlindWords,
+      bold_target_words: words.filter((w) => !blindSet.has(w.toLowerCase())),
+      attack_words: hist.attack_words || [],
+      mainline_words: hist.mainline_words || [],
+      words,
+    },
+  };
+}
+
+function verifyDraftFile(filePath, tracker, drawOverride = null) {
   const absPath = resolve(filePath || RUNTIME.paths.draftPath);
   if (!existsSync(absPath)) {
     throw new Error(`找不到草稿文件: ${absPath}`);
   }
-  if (!tracker.pending_draw) {
-    throw new Error("当前没有 pending_draw，请先运行 node src/tracker.mjs next（或 draw）");
+  const draw = drawOverride || tracker.pending_draw;
+  if (!draw) {
+    throw new Error("当前没有 pending_draw，请先运行 node src/tracker.mjs next（或传 --day N 校验历史天数）");
   }
 
   const md = readFileSync(absPath, "utf-8");
   const passages = extractPassages(md);
   const parsedForRender = parseReadingMarkdown(md);
-  const draw = tracker.pending_draw;
 
   const basicSet = loadAllowedBaseVocabSet();
   const studiedSet = new Set();
@@ -1067,6 +1111,8 @@ function verifyDraftFile(filePath, tracker) {
 
   const minWords = tracker.defaults.passage_min_words ?? PASSAGE_MIN_WORDS;
   const maxWords = tracker.defaults.passage_max_words ?? PASSAGE_MAX_WORDS;
+  const p3MinWords = tracker.defaults.passage3_min_words ?? PASSAGE3_MIN_WORDS;
+  const p3MaxWords = tracker.defaults.passage3_max_words ?? PASSAGE3_MAX_WORDS;
   const expectedPerPassage = draw.words.length / 3;
   const minTargetsPerPassage = Math.max(3, Math.floor(expectedPerPassage) - 3);
   const maxTargetsPerPassage = Math.ceil(expectedPerPassage) + 3;
@@ -1135,10 +1181,14 @@ function verifyDraftFile(filePath, tracker) {
       ? renderedSec.questions.every((q) => q.options.length >= 3)
       : false;
 
+    const pMin = idx === 2 ? p3MinWords : minWords;
+    const pMax = idx === 2 ? p3MaxWords : maxWords;
+
     passageReports.push({
       passage: idx + 1,
       word_count: tokens.length,
-      word_count_ok: tokens.length >= minWords && tokens.length <= maxWords,
+      expected_word_range: `${pMin}–${pMax}`,
+      word_count_ok: tokens.length >= pMin && tokens.length <= pMax,
       target_words_hit_count: targetsHitInPassage.length,
       target_balance_ok:
         targetsHitInPassage.length >= minTargetsPerPassage &&
@@ -1181,6 +1231,18 @@ function verifyDraftFile(filePath, tracker) {
   const badBalancePassages = passageReports.filter((p) => !p.target_balance_ok);
   const badQuestionPassages = passageReports.filter((p) => !p.questions_ok);
 
+  const missingAnswerKeys = [];
+  for (let p = 1; p <= 3; p++) {
+    for (let q = 1; q <= QUESTIONS_PER_PASSAGE; q++) {
+      const k = `p${p}_q${q}`;
+      if (!parsedForRender.answerKey[k]?.answer) {
+        missingAnswerKeys.push(`P${p}-${q}`);
+      }
+    }
+  }
+  const breakdownOk =
+    parsedForRender.hasBreakdownSection && parsedForRender.breakdownCount >= MIN_BREAKDOWN_SENTENCES;
+
   const errors = [];
   if (passages.length !== 3) {
     errors.push(`需要恰好 3 篇使用 <!-- PASSAGE_START --> ... <!-- PASSAGE_END --> 包裹的文章，实际检测到 ${passages.length} 篇`);
@@ -1199,8 +1261,8 @@ function verifyDraftFile(filePath, tracker) {
   }
   if (badLengthPassages.length > 0) {
     errors.push(
-      `篇幅超出 ${minWords}–${maxWords} 词范围：${badLengthPassages
-        .map((p) => `第 ${p.passage} 篇(${p.word_count}词)`)
+      `篇幅超出范围：${badLengthPassages
+        .map((p) => `第 ${p.passage} 篇(${p.word_count}词，要求 ${p.expected_word_range}词)`)
         .join("、")}`
     );
   }
@@ -1223,6 +1285,16 @@ function verifyDraftFile(filePath, tracker) {
       `以下卡壳返场词按规则应取消加粗（盲测检验），但在正文中被加粗了：${wronglyBoldedRetries.join(", ")}`
     );
   }
+  if (missingAnswerKeys.length > 0) {
+    errors.push(
+      `折叠区缺少可机读的参考答案（共缺 ${missingAnswerKeys.length} 题：${missingAnswerKeys.join(", ")}；请使用 '- **P1-1: A** — 解析' 格式）`
+    );
+  }
+  if (!breakdownOk) {
+    errors.push(
+      `折叠区缺少「#### Passage 3 考研长难句主干拆解」板块或拆解句数不足 ${MIN_BREAKDOWN_SENTENCES} 句（当前检测到 ${parsedForRender.breakdownCount} 句）`
+    );
+  }
 
   return {
     passed: errors.length === 0,
@@ -1232,11 +1304,17 @@ function verifyDraftFile(filePath, tracker) {
     missing_targets: missingTargets,
     wrongly_bolded_retries: wronglyBoldedRetries,
     unannotated_oov: Object.fromEntries(unannotatedOov),
+    answer_keys_found: Object.keys(parsedForRender.answerKey).length,
+    missing_answer_keys: missingAnswerKeys,
+    has_p3_breakdown: parsedForRender.hasBreakdownSection,
+    p3_breakdown_count: parsedForRender.breakdownCount,
     limits: {
-      word_count: `${minWords}–${maxWords}`,
+      passage_1_2_words: `${minWords}–${maxWords}`,
+      passage_3_words: `${p3MinWords}–${p3MaxWords}`,
       targets_per_passage: `${minTargetsPerPassage}–${maxTargetsPerPassage}`,
       questions_per_passage: QUESTIONS_PER_PASSAGE,
       max_annotated_oov: maxAnnotated,
+      min_p3_breakdown_sentences: MIN_BREAKDOWN_SENTENCES,
     },
     passages: passageReports,
     errors,
@@ -1244,10 +1322,11 @@ function verifyDraftFile(filePath, tracker) {
 }
 
 function cmdVerify(args) {
-  const { positional } = parseFlags(args);
+  const { opts, positional } = parseFlags(args);
   const targetFile = positional[0] || RUNTIME.paths.draftPath;
   const tracker = loadTracker();
-  const report = verifyDraftFile(targetFile, tracker);
+  const drawOverride = opts.day !== undefined ? buildDrawFromHistory(tracker, opts.day).draw : null;
+  const report = verifyDraftFile(targetFile, tracker, drawOverride);
   console.log(JSON.stringify(report, null, 2));
   if (!report.passed) process.exit(1);
 }
@@ -1255,18 +1334,50 @@ function cmdVerify(args) {
 // ---------- Render & Index CLI ----------
 
 function cmdRender(args) {
-  const { positional } = parseFlags(args);
-  if (!positional[0]) {
-    console.error("用法: node src/tracker.mjs render <阅读Markdown路径>");
-    process.exit(1);
-  }
+  const { opts, positional } = parseFlags(args);
   const tracker = loadTracker();
   const status = buildStatusSummary(tracker);
-  const htmlPath = renderHtmlFromMarkdown(positional[0], {
-    date: getBeijingDate(0),
+
+  if (opts.all) {
+    const rendered = [];
+    const skipped = [];
+    for (const h of tracker.history || []) {
+      const mdPath = join(RUNTIME.paths.dataDir, h.file);
+      if (!existsSync(mdPath)) {
+        skipped.push(h.file);
+        continue;
+      }
+      const htmlPath = renderHtmlFromMarkdown(mdPath, {
+        day: h.day,
+        date: h.date,
+        progressBanner: status.progress_banner,
+        retryBlindWords: h.retry_blind_words || [],
+        contentVersion: h.rewritten_at || "",
+      });
+      rendered.push({ day: h.day, html_path: htmlPath });
+    }
+    const indexPath = renderIndexHtml(tracker, status, RUNTIME.paths.readingsDir, getBeijingDate(0));
+    console.log(
+      JSON.stringify({ action: "render-all", rendered_count: rendered.length, rendered, skipped, index_path: indexPath }, null, 2)
+    );
+    return;
+  }
+
+  if (!positional[0]) {
+    console.error("用法: node src/tracker.mjs render <阅读Markdown路径> | node src/tracker.mjs render --all");
+    process.exit(1);
+  }
+  const absTarget = resolve(positional[0]);
+  const targetBase = basename(absTarget);
+  const matchedHistory = (tracker.history || []).find((h) => basename(h.file) === targetBase);
+  const htmlPath = renderHtmlFromMarkdown(absTarget, {
+    day: matchedHistory?.day,
+    date: matchedHistory?.date || getBeijingDate(0),
     progressBanner: status.progress_banner,
+    retryBlindWords: matchedHistory?.retry_blind_words || [],
+    contentVersion: matchedHistory?.rewritten_at || "",
   });
-  console.log(JSON.stringify({ action: "render", html_path: htmlPath }, null, 2));
+  console.log(JSON.stringify({ action: "render", day: matchedHistory?.day ?? null, html_path: htmlPath }, null, 2));
 }
 
 function cmdIndex() {
@@ -1276,7 +1387,87 @@ function cmdIndex() {
   console.log(JSON.stringify({ action: "index", index_path: indexPath }, null, 2));
 }
 
-// ---------- Commit (Built-in 7-Point Verification) ----------
+// ---------- Commit & In-Place Rewrite (Built-in 9-Point Verification) ----------
+
+function cmdRewrite(args) {
+  const { opts, positional } = parseFlags(args);
+  const tracker = loadTracker();
+  const { history: targetHistory, draw } = buildDrawFromHistory(tracker, opts.day);
+
+  if (opts.prepare) {
+    console.log(
+      JSON.stringify(
+        {
+          action: "rewrite-prepare",
+          day: draw.day,
+          date: draw.date,
+          round: draw.round,
+          archive_file: join(RUNTIME.paths.dataDir, targetHistory.file),
+          draft_path: RUNTIME.paths.draftPath,
+          total_count: draw.total_count,
+          retry_blind_words: draw.retry_blind_words,
+          bold_target_words: draw.bold_target_words,
+          words: draw.words,
+          note: "请使用这批完全相同的目标词重写 3 篇阅读写入 draft_path，然后执行 node src/tracker.mjs rewrite --day " + draw.day,
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+
+  const draftFile = positional[0] || RUNTIME.paths.draftPath;
+  const report = verifyDraftFile(draftFile, tracker, draw);
+  if (!report.passed) {
+    console.error(`Day ${draw.day} 重写校验未通过，拒绝覆盖原文章！请先修复以下问题：`);
+    console.log(JSON.stringify(report, null, 2));
+    process.exit(1);
+  }
+
+  const archivePath = join(RUNTIME.paths.dataDir, targetHistory.file);
+  const archiveDir = dirname(archivePath);
+  if (!existsSync(archiveDir)) mkdirSync(archiveDir, { recursive: true });
+  copyFileSync(resolve(draftFile), archivePath);
+
+  targetHistory.quiz_result = null;
+  targetHistory.rewritten_at = new Date().toISOString();
+  saveTracker(tracker);
+
+  const status = buildStatusSummary(tracker);
+  const htmlPath = renderHtmlFromMarkdown(archivePath, {
+    day: targetHistory.day,
+    date: targetHistory.date,
+    progressBanner: status.progress_banner,
+    retryBlindWords: targetHistory.retry_blind_words || [],
+    contentVersion: targetHistory.rewritten_at,
+  });
+  const indexPath = renderIndexHtml(tracker, status, RUNTIME.paths.readingsDir, getBeijingDate(0));
+
+  console.log(
+    JSON.stringify(
+      {
+        action: "rewrite",
+        day: targetHistory.day,
+        date: targetHistory.date,
+        rewritten_at: targetHistory.rewritten_at,
+        archived_to: archivePath,
+        html_path: htmlPath,
+        index_path: indexPath,
+        covered_words_count: draw.words.length,
+        verify_summary: {
+          target_coverage: report.target_coverage,
+          word_counts: report.passages.map((p) => p.word_count),
+          targets_per_passage: report.passages.map((p) => p.target_words_hit_count),
+          p3_breakdown_count: report.p3_breakdown_count,
+        },
+        status,
+      },
+      null,
+      2
+    )
+  );
+}
 
 function cmdCommit(args) {
   const { positional } = parseFlags(args);
@@ -1330,6 +1521,8 @@ function cmdCommit(args) {
     attack_words: draw.attack_words,
     mainline_words: draw.mainline_words,
     missed_words: [],
+    feedback_synced_at: null,
+    quiz_result: null,
   });
   tracker.pending_draw = null;
   saveTracker(tracker);
@@ -1504,15 +1697,80 @@ function resolveFeedbackToken(rawToken, tracker, studiedRevIndex, extraRevIndex,
   return { kind: "extra", key: canonicalExtra, matched_from: rawToken };
 }
 
+function parseAnswersInput(rawStr) {
+  const cleaned = String(rawStr || "").trim().toUpperCase();
+  if (!cleaned) return {};
+  const map = {};
+  const groups = cleaned
+    .split(/[/,，]+/)
+    .map((g) => g.replace(/[^A-D_]/g, ""))
+    .filter(Boolean);
+  if (groups.length === 3) {
+    groups.forEach((g, pIdx) => {
+      for (let qIdx = 0; qIdx < g.length; qIdx++) {
+        if (g[qIdx] !== "_") map[`p${pIdx + 1}_q${qIdx + 1}`] = g[qIdx];
+      }
+    });
+    return map;
+  }
+  const flat = cleaned.replace(/[^A-D_]/g, "");
+  if (flat.length === 3 * QUESTIONS_PER_PASSAGE) {
+    for (let i = 0; i < flat.length; i++) {
+      if (flat[i] !== "_") {
+        const p = Math.floor(i / QUESTIONS_PER_PASSAGE) + 1;
+        const q = (i % QUESTIONS_PER_PASSAGE) + 1;
+        map[`p${p}_q${q}`] = flat[i];
+      }
+    }
+  }
+  return map;
+}
+
+function gradeAnswersAgainstArchive(rawAnswersStr, archiveRelFile) {
+  const userMap = parseAnswersInput(rawAnswersStr);
+  if (Object.keys(userMap).length === 0) return null;
+  const archiveAbs = join(RUNTIME.paths.dataDir, archiveRelFile);
+  if (!existsSync(archiveAbs)) return null;
+  const md = readFileSync(archiveAbs, "utf-8");
+  const { answerKey } = parseReadingMarkdown(md);
+  const keys = Object.keys(answerKey);
+  if (keys.length === 0) return null;
+
+  let correct = 0;
+  let total = 0;
+  const wrongKeys = [];
+  for (let p = 1; p <= 3; p++) {
+    for (let q = 1; q <= QUESTIONS_PER_PASSAGE; q++) {
+      const k = `p${p}_q${q}`;
+      if (!answerKey[k]?.answer) continue;
+      total += 1;
+      if (userMap[k] === answerKey[k].answer) {
+        correct += 1;
+      } else {
+        wrongKeys.push(`P${p}-${q}`);
+      }
+    }
+  }
+  return {
+    answers_raw: String(rawAnswersStr).trim(),
+    correct,
+    total,
+    wrong_keys: wrongKeys,
+  };
+}
+
 async function cmdFeedback(args) {
   const { opts } = parseFlags(args);
   const rawTokens = (opts.missed || [])
     .flatMap((s) => String(s).split(/[,，\s]+/))
     .map((s) => s.trim())
     .filter(Boolean);
+  const hasAnswers = typeof opts.answers === "string" && opts.answers.trim().length > 0;
 
-  if (rawTokens.length === 0) {
-    console.error("用法: node src/tracker.mjs feedback --missed word1 word2 [--day N] [--no-notepad] [--no-advance]");
+  if (rawTokens.length === 0 && !hasAnswers && !opts["no-missed"]) {
+    console.error(
+      "用法: node src/tracker.mjs feedback [--missed w1 w2 ...] [--answers \"ABB/BBA/ABB\"] [--day N] [--no-missed] [--no-notepad] [--no-advance]"
+    );
     process.exit(1);
   }
 
@@ -1537,11 +1795,12 @@ async function cmdFeedback(args) {
 
   const seenStudied = new Set();
   const seenExtra = new Set();
-  const scheduledStudied = [];
-  const scheduledExtra = [];
+  const pendingStudied = [];
+  const pendingExtra = [];
   const ignoredClicks = [];
   const allCanonicalForNotepad = [];
 
+  // Phase 1: Purely resolve tokens in memory (zero mutations before network sync succeeds)
   for (const raw of rawTokens) {
     const resolved = resolveFeedbackToken(
       raw,
@@ -1560,63 +1819,28 @@ async function cmdFeedback(args) {
       if (seenStudied.has(resolved.key)) continue;
       seenStudied.add(resolved.key);
       const w = tracker.words[resolved.key];
-      w.missed_count += 1;
-      w.retry_stage = Math.min(w.retry_stage + 1, RETRY_INTERVALS.length);
-      const interval = RETRY_INTERVALS[w.retry_stage - 1];
-      w.next_retry_day = retryAnchorDay + interval;
-      scheduledStudied.push({
+      pendingStudied.push({
+        key: resolved.key,
         spelling: w.spelling,
         voc_id: w.voc_id || null,
         matched_from: resolved.matched_from,
-        missed_count: w.missed_count,
-        next_retry_day: w.next_retry_day,
-        interval_days: interval,
       });
       allCanonicalForNotepad.push(w.spelling);
     } else if (resolved.kind === "extra") {
       if (seenExtra.has(resolved.key)) continue;
       seenExtra.add(resolved.key);
-      if (!tracker.extra_words[resolved.key]) {
-        tracker.extra_words[resolved.key] = {
-          spelling: resolved.key,
-          source: "reading_extra",
-          first_missed_day: targetDay,
-          reading_count: 0,
-          last_reading_day: targetDay,
-          last_reading_date: chapterDate,
-          missed_count: 0,
-          retry_stage: 0,
-          next_retry_day: null,
-        };
-      }
-      const ex = tracker.extra_words[resolved.key];
-      ex.missed_count += 1;
-      ex.retry_stage = Math.min(ex.retry_stage + 1, RETRY_INTERVALS.length);
-      const interval = RETRY_INTERVALS[ex.retry_stage - 1];
-      ex.next_retry_day = retryAnchorDay + interval;
-      scheduledExtra.push({
-        spelling: ex.spelling,
+      const existingEx = tracker.extra_words[resolved.key];
+      const spelling = existingEx?.spelling || resolved.key;
+      pendingExtra.push({
+        key: resolved.key,
+        spelling,
         matched_from: resolved.matched_from,
-        missed_count: ex.missed_count,
-        next_retry_day: ex.next_retry_day,
-        interval_days: interval,
-        note: "非墨墨已背词：已加入本地返场与云词本，不计入主线分母、不改动墨墨复习计划",
       });
-      allCanonicalForNotepad.push(ex.spelling);
+      allCanonicalForNotepad.push(spelling);
     }
   }
 
-  if (targetHistory && allCanonicalForNotepad.length > 0) {
-    targetHistory.missed_words = [
-      ...new Set([...(targetHistory.missed_words || []), ...allCanonicalForNotepad.map((w) => w.toLowerCase())]),
-    ];
-  }
-  saveTracker(tracker);
-  const updatedStatus = buildStatusSummary(tracker);
-  if (existsSync(RUNTIME.paths.readingsDir)) {
-    renderIndexHtml(tracker, updatedStatus, RUNTIME.paths.readingsDir, getBeijingDate(0));
-  }
-
+  // Phase 2: Perform MaiMemo network sync FIRST so any network/401 error never dirties local state or double-counts retries
   let notepadResult = null;
   if (!opts["no-notepad"] && allCanonicalForNotepad.length > 0) {
     const notepad = await ensureNotepad(tracker);
@@ -1643,14 +1867,16 @@ async function cmdFeedback(args) {
       appended_chapter: chapterHeader,
       appended_words: allCanonicalForNotepad,
     };
+  } else if (!opts["no-notepad"] && allCanonicalForNotepad.length === 0) {
+    notepadResult = { skipped: true, reason: "本次无卡壳词，已跳过云词本追加" };
   }
 
   let advanceResult = null;
-  if (!opts["no-advance"] && scheduledStudied.length > 0) {
+  if (!opts["no-advance"] && pendingStudied.length > 0) {
     try {
       const vocIds = [];
       const needLookup = [];
-      for (const u of scheduledStudied) {
+      for (const u of pendingStudied) {
         if (u.voc_id) vocIds.push(u.voc_id);
         else needLookup.push(u.spelling);
       }
@@ -1670,10 +1896,83 @@ async function cmdFeedback(args) {
         });
       }
     } catch (err) {
+      if (opts["no-notepad"]) throw err;
       advanceResult = { error: err instanceof Error ? err.message : String(err) };
     }
-  } else if (!opts["no-advance"] && scheduledStudied.length === 0) {
-    advanceResult = { skipped: true, reason: "本次卡壳词均非墨墨已背词，已安全跳过 study advance" };
+  } else if (!opts["no-advance"] && pendingStudied.length === 0) {
+    advanceResult = {
+      skipped: true,
+      reason:
+        allCanonicalForNotepad.length === 0
+          ? "本次无卡壳词，已跳过 study advance"
+          : "本次卡壳词均非墨墨已背词，已安全跳过 study advance",
+    };
+  }
+
+  // Phase 3: Commit deterministic local mutations, stamp feedback_synced_at, save ledger, and rebuild index.html
+  const scheduledStudied = [];
+  for (const item of pendingStudied) {
+    const w = tracker.words[item.key];
+    w.missed_count += 1;
+    w.retry_stage = Math.min(w.retry_stage + 1, RETRY_INTERVALS.length);
+    const interval = RETRY_INTERVALS[w.retry_stage - 1];
+    w.next_retry_day = retryAnchorDay + interval;
+    scheduledStudied.push({
+      spelling: w.spelling,
+      matched_from: item.matched_from,
+      missed_count: w.missed_count,
+      next_retry_day: w.next_retry_day,
+      interval_days: interval,
+    });
+  }
+
+  const scheduledExtra = [];
+  for (const item of pendingExtra) {
+    if (!tracker.extra_words[item.key]) {
+      tracker.extra_words[item.key] = {
+        spelling: item.key,
+        source: "reading_extra",
+        first_missed_day: targetDay,
+        reading_count: 0,
+        last_reading_day: targetDay,
+        last_reading_date: chapterDate,
+        missed_count: 0,
+        retry_stage: 0,
+        next_retry_day: null,
+      };
+    }
+    const ex = tracker.extra_words[item.key];
+    ex.missed_count += 1;
+    ex.retry_stage = Math.min(ex.retry_stage + 1, RETRY_INTERVALS.length);
+    const interval = RETRY_INTERVALS[ex.retry_stage - 1];
+    ex.next_retry_day = retryAnchorDay + interval;
+    scheduledExtra.push({
+      spelling: ex.spelling,
+      matched_from: item.matched_from,
+      missed_count: ex.missed_count,
+      next_retry_day: ex.next_retry_day,
+      interval_days: interval,
+      note: "非墨墨已背词：已加入本地返场与云词本，不计入主线分母、不改动墨墨复习计划",
+    });
+  }
+
+  let quizResult = null;
+  if (targetHistory) {
+    if (allCanonicalForNotepad.length > 0) {
+      targetHistory.missed_words = [
+        ...new Set([...(targetHistory.missed_words || []), ...allCanonicalForNotepad.map((w) => w.toLowerCase())]),
+      ];
+    }
+    if (hasAnswers) {
+      quizResult = gradeAnswersAgainstArchive(opts.answers, targetHistory.file);
+      if (quizResult) targetHistory.quiz_result = quizResult;
+    }
+    targetHistory.feedback_synced_at = new Date().toISOString();
+  }
+  saveTracker(tracker);
+  const updatedStatus = buildStatusSummary(tracker);
+  if (existsSync(RUNTIME.paths.readingsDir)) {
+    renderIndexHtml(tracker, updatedStatus, RUNTIME.paths.readingsDir, getBeijingDate(0));
   }
 
   console.log(
@@ -1681,7 +1980,9 @@ async function cmdFeedback(args) {
       {
         action: "feedback",
         day: targetDay,
-        scheduled_studied_retries: scheduledStudied.map(({ voc_id: _v, ...rest }) => rest),
+        quiz_result: quizResult,
+        feedback_synced_at: targetHistory?.feedback_synced_at ?? null,
+        scheduled_studied_retries: scheduledStudied,
         extra_reading_words: scheduledExtra,
         ignored_clicks: ignoredClicks,
         notepad_sync: notepadResult,
@@ -1707,14 +2008,15 @@ function printHelp() {
       "  next [--count 36] [--attack 12]             【推荐】一步完成墨墨实时同步 + 锁定当日目标词",
       "  sync                                        从墨墨 API 全量实时同步所有已学词汇（直连提速）",
       "  draw [--count 36] [--attack 12]             确定性抽取当日 3 篇阅读目标词并锁单",
-      "  verify [草稿.md]                            单独运行 7 项硬指标机检（默认 data/draft_reading.md）",
-      "  commit [草稿.md]                            内置 7 项机检；通过后归档 .md/.html 并更新总目录",
+      "  verify [草稿.md] [--day N]                  单独运行 9 项硬指标机检（加 --day N 可按历史词单校验）",
+      "  commit [草稿.md]                            内置 9 项机检；通过后归档 .md/.html 并更新总目录",
+      "  rewrite [--prepare] [--day N] [草稿.md]     换文章不换词：复用某天原词单过 9 项机检并原位重写",
       "  status                                      查看当前轮次覆盖进度与待返场词统计",
       "  weekly [--days 7]                           生成周复盘统计报告（覆盖数、卡壳 Top 词、剩余天数）",
-      "  render <阅读.md>                            将阅读 Markdown 渲染为本地点选卡壳词 HTML 页面",
+      "  render <阅读.md> | render --all             将单篇或全部历史阅读渲染为最新交互式 HTML 页面",
       "  index                                       重建阅读总目录网页 data/readings/index.html",
       "  init-notepad                                在墨墨创建私有云词本（默认《AI 阅读卡壳词》）",
-      "  feedback --missed w1 w2 ... [--day N]       自动还原词形+记录返场+同步云词本+仅对已背词触发提前复习",
+      "  feedback [--missed w1 ...] [--answers ...]  归档成绩+词形还原+返场排期+云词本+已背词提前复习",
     ].join("\n")
   );
 }
@@ -1749,6 +2051,9 @@ async function main() {
       break;
     case "commit":
       cmdCommit(rest);
+      break;
+    case "rewrite":
+      cmdRewrite(rest);
       break;
     case "render":
       cmdRender(rest);

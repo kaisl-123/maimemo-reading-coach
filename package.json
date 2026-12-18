@@ -20,6 +20,7 @@
     "tracker:status": "node src/tracker.mjs status",
     "weekly": "node src/tracker.mjs weekly",
     "index": "node src/tracker.mjs index",
+    "render:all": "node src/tracker.mjs render --all",
     "draw": "node src/tracker.mjs draw",
     "init-notepad": "node src/tracker.mjs init-notepad"
   },
