@@ -1,0 +1,29 @@
+{
+  "name": "maimemo-reading-coach",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Zero-omission controlled-vocabulary daily reading review system powered by MaiMemo OpenAPI",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "memo": "node src/memo.mjs",
+    "status": "node src/memo.mjs status",
+    "login": "node src/memo.mjs auth login",
+    "whoami": "node src/memo.mjs auth whoami",
+    "snapshot": "node src/memo.mjs snapshot",
+    "progress": "node src/memo.mjs study progress",
+    "today": "node src/memo.mjs study today",
+    "sticking": "node src/memo.mjs study records -t STICKING",
+    "notepads": "node src/memo.mjs notepad list",
+    "next": "node src/tracker.mjs next",
+    "sync": "node src/tracker.mjs sync",
+    "tracker:status": "node src/tracker.mjs status",
+    "weekly": "node src/tracker.mjs weekly",
+    "index": "node src/tracker.mjs index",
+    "draw": "node src/tracker.mjs draw",
+    "init-notepad": "node src/tracker.mjs init-notepad"
+  },
+  "dependencies": {
+    "@maimemo/memo-api": "^1.3.1"
+  }
+}
